@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Destroy Page — Eater (local visual only) v2.2
+// @name         Destroy Page — Canvas Eater v2.3
 // @namespace    local.destroy.eater
-// @version      2.2
-// @description  Cursor eats through the page visually (ragged holes + crumbs). Toggle Alt+E.
+// @version      2.3
+// @description  Cursor erases a film over the page (ragged holes + crumbs). Toggle Alt+E.
 // @match        *://*/*
 // @grant        none
 // ==/UserScript==
@@ -11,118 +11,77 @@
   'use strict';
 
   const CONFIG = window.DP_CONFIG || {
-    brushSize: 70,        // радиус «укуса» в px
-    biteEvery: 12,        // рисовать укус каждые N px движения
-    crumbsPerBite: 6,     // частиц на укус
-    maxMasks: 400         // максимум активных масок (защита от тормозов)
+    filmColor: 'rgba(10,10,12,0.92)', // цвет плёнки, которую «съедаем»
+    brushSize: 70,                    // радиус укуса
+    biteEvery: 10,                    // рисовать укус каждые N px движения
+    crumbsPerBite: 6
   };
 
   let active = false;
-  let overlay = null, overlayCtx = null;
+  let canvas = null, ctx = null;
+  let crumbsCanvas = null, crumbsCtx = null;
   let lastX = 0, lastY = 0, moved = 0;
   let rafId = null;
-  const bitten = new WeakSet();
+  const crumbs = [];
 
-  // Слой-маска для элемента
-  function ensureMask(el) {
-    if (bitten.has(el)) return el._dpMask;
-    if (!el._dpMask) {
-      const maskId = 'dpm-' + Math.random().toString(36).slice(2);
-      const svgNS = 'http://www.w3.org/2000/svg';
-      const svg = document.createElementNS(svgNS, 'svg');
-      svg.setAttribute('width', '0');
-      svg.setAttribute('height', '0');
-      svg.style.position = 'absolute';
-      const mask = document.createElementNS(svgNS, 'mask');
-      mask.setAttribute('id', maskId);
-      // Белый фон = видимая область, чёрные дырки = съедено
-      const bg = document.createElementNS(svgNS, 'rect');
-      bg.setAttribute('width', '100%');
-      bg.setAttribute('height', '100%');
-      bg.setAttribute('fill', 'white');
-      mask.appendChild(bg);
-      svg.appendChild(mask);
-      document.body.appendChild(svg);
-
-      el._dpMaskSvg = svg;
-      el._dpMaskId = maskId;
-      el._dpMask = mask;
-      el._dpMaskRect = bg;
-
-      // Применяем маску
-      el.style.webkitMaskImage = `url(#${maskId})`;
-      el.style.maskImage = `url(#${maskId})`;
-      el.style.webkitMaskRepeat = 'no-repeat';
-      el.style.maskRepeat = 'no-repeat';
-      el.style.webkitMaskSize = '100% 100%';
-      el.style.maskSize = '100% 100%';
-      el.style.webkitMaskMode = 'luminance';
-      el.style.maskMode = 'luminance';
+  function ensureCanvases() {
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+      Object.assign(canvas.style, {
+        position: 'fixed', inset: '0', pointerEvents: 'none',
+        zIndex: 2147483646
+      });
+      document.body.appendChild(canvas);
+      ctx = canvas.getContext('2d');
+      fillFilm();
     }
-    bitten.add(el);
-    return el._dpMask;
+    if (!crumbsCanvas) {
+      crumbsCanvas = document.createElement('canvas');
+      crumbsCanvas.width = window.innerWidth;
+      crumbsCanvas.height = window.innerHeight;
+      Object.assign(crumbsCanvas.style, {
+        position: 'fixed', inset: '0', pointerEvents: 'none',
+        zIndex: 2147483647
+      });
+      document.body.appendChild(crumbsCanvas);
+      crumbsCtx = crumbsCanvas.getContext('2d');
+    }
   }
 
-  // Рисуем рваный укус в маске элемента (в относительных координатах)
-  function biteElement(el, relX, relY, radius) {
-    const mask = ensureMask(el);
-    if (!mask) return;
-    const svgNS = 'http://www.w3.org/2000/svg';
+  function fillFilm() {
+    if (!ctx) return;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = CONFIG.filmColor;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
 
-    // Основная дырка
-    const main = document.createElementNS(svgNS, 'circle');
-    main.setAttribute('cx', relX);
-    main.setAttribute('cy', relY);
-    main.setAttribute('r', radius * (0.85 + Math.random() * 0.3));
-    main.setAttribute('fill', 'black');
-    mask.appendChild(main);
+  // Стираем рваную дырку
+  function eraseHole(x, y, radius) {
+    if (!ctx) return;
+    ctx.globalCompositeOperation = 'destination-out';
 
-    // Рваные «брызги» вокруг
+    // основная дырка
+    ctx.beginPath();
+    ctx.arc(x, y, radius * (0.85 + Math.random() * 0.3), 0, Math.PI * 2);
+    ctx.fill();
+
+    // рваные брызги
     const splashes = 6 + Math.floor(Math.random() * 6);
     for (let i = 0; i < splashes; i++) {
       const ang = Math.random() * Math.PI * 2;
       const dist = radius * (0.6 + Math.random() * 0.9);
       const r = radius * (0.12 + Math.random() * 0.25);
-      const c = document.createElementNS(svgNS, 'circle');
-      c.setAttribute('cx', relX + Math.cos(ang) * dist);
-      c.setAttribute('cy', relY + Math.sin(ang) * dist);
-      c.setAttribute('r', r);
-      c.setAttribute('fill', 'black');
-      mask.appendChild(c);
+      ctx.beginPath();
+      ctx.arc(x + Math.cos(ang) * dist, y + Math.sin(ang) * dist, r, 0, Math.PI * 2);
+      ctx.fill();
     }
 
-    // Если в маске слишком много узлов — чистим старые (защита от тормозов)
-    if (mask.childNodes.length > CONFIG.maxMasks) {
-      // оставляем только bg + последние ~200
-      while (mask.childNodes.length > 200) {
-        mask.removeChild(mask.childNodes[1]);
-      }
-    }
+    ctx.globalCompositeOperation = 'source-over';
   }
 
-  // Оверлей для искр/крошек
-  function ensureOverlay() {
-    if (overlay) return;
-    overlay = document.createElement('canvas');
-    overlay.width = window.innerWidth;
-    overlay.height = window.innerHeight;
-    Object.assign(overlay.style, {
-      position: 'fixed', inset: '0', pointerEvents: 'none',
-      zIndex: 2147483647
-    });
-    document.body.appendChild(overlay);
-    overlayCtx = overlay.getContext('2d');
-    window.addEventListener('resize', () => {
-      if (!overlay) return;
-      overlay.width = window.innerWidth;
-      overlay.height = window.innerHeight;
-    });
-  }
-
-  // Частицы-крошки
-  const crumbs = [];
   function spawnCrumbs(x, y) {
-    ensureOverlay();
     const n = CONFIG.crumbsPerBite;
     for (let i = 0; i < n; i++) {
       crumbs.push({
@@ -137,8 +96,8 @@
   }
 
   function drawCrumbs() {
-    if (!overlayCtx) return;
-    overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+    if (!crumbsCtx) return;
+    crumbsCtx.clearRect(0, 0, crumbsCanvas.width, crumbsCanvas.height);
     for (let i = crumbs.length - 1; i >= 0; i--) {
       const c = crumbs[i];
       c.x += c.vx;
@@ -146,14 +105,13 @@
       c.vy += 0.15;
       c.life -= 0.02;
       if (c.life <= 0) { crumbs.splice(i, 1); continue; }
-      overlayCtx.globalAlpha = c.life;
-      overlayCtx.fillStyle = `hsl(${c.hue}, 90%, 60%)`;
-      overlayCtx.fillRect(c.x, c.y, c.size, c.size);
+      crumbsCtx.globalAlpha = c.life;
+      crumbsCtx.fillStyle = `hsl(${c.hue}, 90%, 60%)`;
+      crumbsCtx.fillRect(c.x, c.y, c.size, c.size);
     }
-    overlayCtx.globalAlpha = 1;
+    crumbsCtx.globalAlpha = 1;
   }
 
-  // Обработка движения мыши
   function onMove(e) {
     if (!active) return;
     const dx = e.clientX - lastX;
@@ -164,19 +122,7 @@
     if (moved < CONFIG.biteEvery) return;
     moved = 0;
 
-    // Берём элемент прямо под курсором
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    if (!el || el === document.body || el === document.documentElement) return;
-    if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') return;
-    if (el === overlay) return;
-
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 4 || rect.height < 4) return;
-
-    const relX = e.clientX - rect.left;
-    const relY = e.clientY - rect.top;
-
-    biteElement(el, relX, relY, CONFIG.brushSize);
+    eraseHole(e.clientX, e.clientY, CONFIG.brushSize);
     spawnCrumbs(e.clientX, e.clientY);
   }
 
@@ -189,7 +135,7 @@
   function enable() {
     if (active) return;
     active = true;
-    ensureOverlay();
+    ensureCanvases();
     document.addEventListener('mousemove', onMove, { passive: true });
     rafId = requestAnimationFrame(tick);
   }
@@ -200,25 +146,29 @@
     document.removeEventListener('mousemove', onMove);
     if (rafId) cancelAnimationFrame(rafId);
     rafId = null;
-
-    // Убираем все маски и возвращаем элементы
-    document.querySelectorAll('[id^="dpm-"]').forEach(svg => svg.remove());
-    // Сбрасываем mask-image у всех, кому ставили
-    document.querySelectorAll('*').forEach(el => {
-      if (el.style && el.style.maskImage) {
-        el.style.maskImage = '';
-        el.style.webkitMaskImage = '';
-      }
-    });
-    if (overlay) { overlay.remove(); overlay = null; overlayCtx = null; }
+    if (canvas) { canvas.remove(); canvas = null; ctx = null; }
+    if (crumbsCanvas) { crumbsCanvas.remove(); crumbsCanvas = null; crumbsCtx = null; }
     crumbs.length = 0;
   }
 
   function toggle() { active ? disable() : enable(); }
 
+  // Ресайз
+  window.addEventListener('resize', () => {
+    if (canvas) {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+      fillFilm();
+    }
+    if (crumbsCanvas) {
+      crumbsCanvas.width = window.innerWidth;
+      crumbsCanvas.height = window.innerHeight;
+    }
+  });
+
   // Кнопка
   const btn = document.createElement('button');
-  btn.textContent = '🍽️ Eater v2.2';
+  btn.textContent = '🍽️ Eater v2.3';
   Object.assign(btn.style, {
     position: 'fixed', right: '16px', bottom: '16px', zIndex: 2147483647,
     padding: '8px 12px', background: '#111', color: '#ff0',
