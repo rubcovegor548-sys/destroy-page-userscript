@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Destroy Page — Canvas Physics v5.0
-// @namespace    local.destroy.physics
-// @version      5.0
-// @description  Cursor destroys page snapshot with pure-JS physics. Toggle Alt+E.
+// @name         Destroy Page — Chunk Eater v6.0
+// @namespace    local.destroy.chunks
+// @version      6.0
+// @description  Cursor tears page into flying chunks. No hiding of page, no external libs. Toggle Alt+E.
 // @match        *://*/*
 // @grant        none
 // ==/UserScript==
@@ -11,295 +11,240 @@
   'use strict';
 
   const CONFIG = window.DP_CONFIG || {
-    gravity: 1800,        // ускорение свободного падения (px/s^2)
-    restitution: 0.45,    // отскок
-    friction: 0.985,      // затухание скорости
-    brushRadius: 80,      // радиус влияния курсора
-    brushForce: 450,      // сила толчка курсора
-    explosionRadius: 260, // радиус взрыва
-    explosionForce: 1800, // сила взрыва
-    cellSize: 32          // размер сетки дробления
+    biteRadius: 70,         // радиус откуса
+    chunksPerBite: 3,       // кусков за один укус
+    gravity: 0.8,           // гравитация
+    friction: 0.99,         // трение
+    restitution: 0.4,       // отскок
+    maxAreaRatio: 0.45      // не жрать элемент больше 45% экрана
   };
 
+  const SKIP = new Set(['HTML','BODY','SCRIPT','STYLE','HEAD','META','LINK','VIDEO','AUDIO','IFRAME','INPUT','TEXTAREA','SELECT','CANVAS']);
+  const chunks = [];
+  const detached = new WeakSet();
   let active = false;
   let rafId = null;
-  let canvas = null, ctx = null;
-  let offCanvas = null; // снимок страницы
-  let particles = [];   // физические куски
-  let snapshotReady = false;
-  let bgColor = '#0d0c0b';
-  let lastTime = 0;
-  let mouse = { x: 0, y: 0, active: false };
+  let styleEl = null;
+  let lastX = 0, lastY = 0, moved = 0;
 
-  // ===== Снимок страницы =====
-  // Пытаемся отрисовать страницу в SVG foreignObject — надёжный трюк без html2canvas
-  function takeSnapshot() {
-    return new Promise((resolve) => {
-      const w = window.innerWidth;
-      const h = window.innerHeight;
+  // ---------- Рваный clip-path ----------
+  function raggedPolygon() {
+    const pts = [];
+    const n = 8 + Math.floor(Math.random() * 6);
+    for (let i = 0; i < n; i++) {
+      const ang = (i / n) * Math.PI * 2;
+      const r = 35 + Math.random() * 18; // от центра
+      const x = 50 + Math.cos(ang) * r;
+      const y = 50 + Math.sin(ang) * r;
+      pts.push(`${x.toFixed(1)}% ${y.toFixed(1)}%`);
+    }
+    return `polygon(${pts.join(',')})`;
+  }
 
-      // Скрываем нашу кнопку на время снимка
-      const btn = document.getElementById('dp-toggle-btn');
-      if (btn) btn.style.display = 'none';
+  // ---------- Отрыв куска ----------
+  function detachChunk(el, mouseX, mouseY, power) {
+    if (!el || SKIP.has(el.tagName)) return;
+    if (detached.has(el)) return;
+    if (el.dataset.dpChunk) return;
 
-      // Клонируем весь body (кроме скриптов и нашего canvas)
-      const clone = document.body.cloneNode(true);
-      clone.querySelectorAll('script, #dp-canvas, #dp-toggle-btn').forEach(n => n.remove());
-      
-      // Вычисляем стили для инлайн-рендера (упрощённо)
-      const html = new XMLSerializer().serializeToString(clone);
-      const styleTags = Array.from(document.querySelectorAll('style, link[rel="stylesheet"]'))
-        .map(n => n.outerHTML).join('');
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 6 || rect.height < 6) return;
+    if (rect.width * rect.height > window.innerWidth * window.innerHeight * CONFIG.maxAreaRatio) return;
 
-      const svgData = `
-        <svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">
-          <foreignObject width="100%" height="100%">
-            <div xmlns="http://www.w3.org/1999/xhtml" style="width:${w}px;height:${h}px;overflow:hidden;background:${bgColor}">
-              ${styleTags}
-              ${html}
-            </div>
-          </foreignObject>
-        </svg>`;
+    // Клонируем кусок
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll('script,style').forEach(n => n.remove());
+    clone.dataset.dpChunk = '1';
+    clone.classList.add('dp-chunk');
 
-      const img = new Image();
-      const svgBlob = new Blob([svgData], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(svgBlob);
+    const poly = raggedPolygon();
+    Object.assign(clone.style, {
+      position: 'fixed',
+      left: rect.left + 'px',
+      top: rect.top + 'px',
+      width: rect.width + 'px',
+      height: rect.height + 'px',
+      margin: '0',
+      pointerEvents: 'none',
+      zIndex: '2147483000',
+      transform: 'translate(0,0) rotate(0deg)',
+      clipPath: poly,
+      webkitClipPath: poly,
+      willChange: 'transform'
+    });
 
-      img.onload = () => {
-        offCanvas = document.createElement('canvas');
-        offCanvas.width = w;
-        offCanvas.height = h;
-        const offCtx = offCanvas.getContext('2d');
-        offCtx.fillStyle = bgColor;
-        offCtx.fillRect(0, 0, w, h);
-        offCtx.drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
-        if (btn) btn.style.display = '';
-        snapshotReady = true;
-        resolve();
-      };
-      img.onerror = () => {
-        // Fallback: просто заливаем фоном (если foreignObject не сработал)
-        offCanvas = document.createElement('canvas');
-        offCanvas.width = w;
-        offCanvas.height = h;
-        const offCtx = offCanvas.getContext('2d');
-        offCtx.fillStyle = bgColor;
-        offCtx.fillRect(0, 0, w, h);
-        URL.revokeObjectURL(url);
-        if (btn) btn.style.display = '';
-        snapshotReady = true;
-        resolve();
-      };
-      img.src = url;
+    document.body.appendChild(clone);
+
+    // Скрываем оригинал (НЕ удаляем)
+    if (!el.dataset.dpOrigHidden) {
+      el.dataset.dpOrigHidden = '1';
+      el.dataset.dpOrigVis = el.style.visibility;
+      el.style.visibility = 'hidden';
+      detached.add(el);
+    }
+
+    // Импульс от мыши
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dx = cx - mouseX;
+    const dy = cy - mouseY;
+    const dist = Math.max(1, Math.hypot(dx, dy));
+
+    chunks.push({
+      el: clone,
+      x: rect.left, y: rect.top,
+      vx: (dx / dist) * (4 + Math.random() * 4) * power,
+      vy: (dy / dist) * (4 + Math.random() * 4) * power - 2,
+      rot: 0,
+      vr: (Math.random() - 0.5) * 12 * power,
+      w: rect.width, h: rect.height
     });
   }
 
-  // ===== Создание физических кусков из снимка =====
-  function buildGridFromSnapshot() {
-    particles = [];
-    if (!offCanvas) return;
-    const w = offCanvas.width, h = offCanvas.height;
-    const cs = CONFIG.cellSize;
-    const offCtx = offCanvas.getContext('2d');
-
-    for (let y = 0; y < h; y += cs) {
-      for (let x = 0; x < w; x += cs) {
-        const cw = Math.min(cs, w - x);
-        const ch = Math.min(cs, h - y);
-
-        // Берём кусок пикселей из снимка
-        const piece = document.createElement('canvas');
-        piece.width = cw;
-        piece.height = ch;
-        const pctx = piece.getContext('2d');
-        pctx.drawImage(offCanvas, x, y, cw, ch, 0, 0, cw, ch);
-
-        // Пропускаем пустые однотонные куски (оптимизация)
-        const data = pctx.getImageData(0, 0, cw, ch).data;
-        let nonBg = false;
-        for (let i = 0; i < data.length; i += 16) {
-          // Сравниваем с фоном (грубо)
-          if (Math.abs(data[i] - 13) > 15 || Math.abs(data[i+1] - 12) > 15 || Math.abs(data[i+2] - 11) > 15) {
-            nonBg = true; break;
-          }
-        }
-        // Всё равно добавляем (чтобы было что разрушать), но помечаем
-        particles.push({
-          canvas: piece,
-          x: x + cw / 2,
-          y: y + ch / 2,
-          w: cw, h: ch,
-          vx: 0, vy: 0,
-          rot: 0, vr: 0,
-          mass: 1,
-          asleep: true // спит, пока курсор не тронет
-        });
-      }
+  // ---------- Поиск элемента под курсором ----------
+  function findTarget(x, y) {
+    let el = document.elementFromPoint(x, y);
+    while (el && (SKIP.has(el.tagName) || el.classList.contains('dp-chunk'))) {
+      el = el.parentElement;
     }
+    if (!el || el === document.body || el === document.documentElement) return null;
+    return el;
   }
 
-  // ===== Физика =====
-  function step(dt) {
-    const w = canvas.width, h = canvas.height;
-    const g = CONFIG.gravity;
-    const floorY = h - 10;
-
-    for (const p of particles) {
-      if (p.asleep) continue;
-
-      p.vy += g * dt;
-      p.vx *= CONFIG.friction;
-      p.vy *= CONFIG.friction;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.rot += p.vr * dt;
-      p.vr *= 0.99;
-
-      // Пол
-      const halfH = p.h / 2;
-      if (p.y + halfH > floorY) {
-        p.y = floorY - halfH;
-        p.vy *= -CONFIG.restitution;
-        p.vx *= 0.8;
-        p.vr *= 0.7;
-        if (Math.abs(p.vy) < 20) p.vy = 0;
-      }
-      // Стены
-      const halfW = p.w / 2;
-      if (p.x - halfW < 0) { p.x = halfW; p.vx *= -CONFIG.restitution; }
-      if (p.x + halfW > w) { p.x = w - halfW; p.vx *= -CONFIG.restitution; }
-    }
-  }
-
-  // ===== Курсор-толкатель =====
-  function brushAt(mx, my) {
-    const R = CONFIG.brushRadius;
-    for (const p of particles) {
-      const dx = p.x - mx;
-      const dy = p.y - my;
-      const d = Math.hypot(dx, dy);
-      if (d < R && d > 0.1) {
-        const force = (1 - d / R) * CONFIG.brushForce;
-        p.vx += (dx / d) * force;
-        p.vy += (dy / d) * force - force * 0.3;
-        p.vr += (Math.random() - 0.5) * 10;
-        p.asleep = false;
-      }
-    }
-  }
-
-  // ===== Взрыв =====
-  function explode(mx, my) {
-    const R = CONFIG.explosionRadius;
-    for (const p of particles) {
-      const dx = p.x - mx;
-      const dy = p.y - my;
-      const d = Math.hypot(dx, dy);
-      if (d < R && d > 0.1) {
-        const force = (1 - d / R) * CONFIG.explosionForce;
-        p.vx += (dx / d) * force;
-        p.vy += (dy / d) * force - force * 0.5;
-        p.vr += (Math.random() - 0.5) * 40;
-        p.asleep = false;
-      }
-    }
-  }
-
-  // ===== Отрисовка =====
-  function render() {
-    ctx.fillStyle = bgColor;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    for (const p of particles) {
-      ctx.save();
-      ctx.translate(p.x, p.y);
-      ctx.rotate(p.rot);
-      ctx.drawImage(p.canvas, -p.w / 2, -p.h / 2);
-      ctx.restore();
-    }
-  }
-
-  // ===== Главный цикл =====
-  function loop(now) {
-    if (!active) return;
-    const dt = Math.min(0.033, (now - lastTime) / 1000);
-    lastTime = now;
-
-    if (mouse.active) brushAt(mouse.x, mouse.y);
-    step(dt);
-    render();
-    rafId = requestAnimationFrame(loop);
-  }
-
-  // ===== События =====
+  // ---------- Движение мыши ----------
   function onMove(e) {
-    mouse.x = e.clientX; mouse.y = e.clientY; mouse.active = true;
+    if (!active) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    moved += Math.hypot(dx, dy);
+    lastX = e.clientX; lastY = e.clientY;
+
+    if (moved < 10) return; // порог, чтобы не спамить
+    moved = 0;
+
+    const target = findTarget(e.clientX, e.clientY);
+    if (!target) return;
+
+    const speed = Math.hypot(dx, dy);
+    const power = Math.min(2.5, 0.6 + speed / 30);
+
+    for (let i = 0; i < CONFIG.chunksPerBite; i++) {
+      detachChunk(target, e.clientX, e.clientY, power);
+      break; // один и тот же элемент — один раз; если нужен разлёт по нескольким, увеличь
+    }
   }
-  function onLeave() { mouse.active = false; }
+
+  // ---------- Клик — взрыв ----------
   function onClick(e) {
     if (!active) return;
-    explode(e.clientX, e.clientY);
+    const R = 260;
+    for (const c of chunks) {
+      const cx = c.x + c.w / 2;
+      const cy = c.y + c.h / 2;
+      const dx = cx - e.clientX;
+      const dy = cy - e.clientY;
+      const d = Math.hypot(dx, dy);
+      if (d < R) {
+        const f = (1 - d / R) * 25;
+        c.vx += (dx / d || 0) * f;
+        c.vy += (dy / d || 0) * f - 6;
+        c.vr += (Math.random() - 0.5) * 25;
+      }
+    }
   }
 
-  // ===== Включение =====
-  async function enable() {
+  // ---------- Физика ----------
+  function tick() {
+    if (!active) return;
+    const H = window.innerHeight;
+
+    for (let i = chunks.length - 1; i >= 0; i--) {
+      const c = chunks[i];
+      c.vy += CONFIG.gravity;
+      c.vx *= CONFIG.friction;
+      c.vy *= CONFIG.friction;
+      c.x += c.vx;
+      c.y += c.vy;
+      c.rot += c.vr;
+
+      // Пол
+      if (c.y + c.h > H) {
+        c.y = H - c.h;
+        c.vy *= -CONFIG.restitution;
+        c.vx *= 0.8;
+        c.vr *= 0.7;
+        if (Math.abs(c.vy) < 1) c.vy = 0;
+      }
+
+      // Улетел за экран — удаляем
+      if (c.y > H + 200 || c.x < -300 || c.x > window.innerWidth + 300) {
+        c.el.remove();
+        chunks.splice(i, 1);
+        continue;
+      }
+
+      c.el.style.left = c.x + 'px';
+      c.el.style.top = c.y + 'px';
+      c.el.style.transform = `rotate(${c.rot}deg)`;
+    }
+
+    rafId = requestAnimationFrame(tick);
+  }
+
+  // ---------- Вкл/выкл ----------
+  function enable() {
     if (active) return;
-
-    // Создаём canvas поверх всего
-    canvas = document.createElement('canvas');
-    canvas.id = 'dp-canvas';
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
-    Object.assign(canvas.style, {
-      position: 'fixed', inset: '0', zIndex: 2147483646,
-      pointerEvents: 'none'
-    });
-    document.body.appendChild(canvas);
-    ctx = canvas.getContext('2d');
-
-    // Скрываем оригинальную страницу визуально (через снимок)
-    document.body.style.visibility = 'hidden';
-    canvas.style.visibility = 'visible';
-
-    await takeSnapshot();
-    buildGridFromSnapshot();
-
     active = true;
-    lastTime = performance.now();
 
-    window.addEventListener('mousemove', onMove, { passive: true });
-    window.addEventListener('mouseleave', onLeave);
-    window.addEventListener('click', onClick, true);
-    rafId = requestAnimationFrame(loop);
+    styleEl = document.createElement('style');
+    styleEl.textContent = `
+      .dp-chunk {
+        position: fixed !important;
+        margin: 0 !important;
+        pointer-events: none !important;
+        transition: none !important;
+        z-index: 2147483000 !important;
+      }
+    `;
+    document.head.appendChild(styleEl);
+
+    document.addEventListener('mousemove', onMove, { passive: true });
+    document.addEventListener('click', onClick, true);
+
+    rafId = requestAnimationFrame(tick);
   }
 
-  // ===== Выключение =====
   function disable() {
     if (!active) return;
     active = false;
-    window.removeEventListener('mousemove', onMove);
-    window.removeEventListener('mouseleave', onLeave);
-    window.removeEventListener('click', onClick, true);
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('click', onClick, true);
     if (rafId) cancelAnimationFrame(rafId);
     rafId = null;
-    if (canvas) { canvas.remove(); canvas = null; ctx = null; }
-    document.body.style.visibility = '';
-    particles = [];
-    offCanvas = null;
-    snapshotReady = false;
+
+    // Возвращаем скрытые оригиналы
+    document.querySelectorAll('[data-dp-orig-hidden]').forEach(el => {
+      el.style.visibility = el.dataset.dpOrigVis || '';
+      delete el.dataset.dpOrigHidden;
+      delete el.dataset.dpOrigVis;
+    });
+
+    // Удаляем куски
+    document.querySelectorAll('.dp-chunk').forEach(n => n.remove());
+    chunks.length = 0;
+
+    if (styleEl) { styleEl.remove(); styleEl = null; }
   }
 
   function toggle() { active ? disable() : enable(); }
 
-  // ===== UI кнопка =====
+  // ---------- UI ----------
   const btn = document.createElement('button');
-  btn.id = 'dp-toggle-btn';
-  btn.textContent = '💥 Physics v5.0';
+  btn.textContent = '💥 Eater v6.0';
   Object.assign(btn.style, {
     position: 'fixed', right: '16px', bottom: '16px', zIndex: 2147483647,
-    padding: '8px 12px', background: '#111', color: '#f55',
-    border: '1px solid #f55', borderRadius: '8px',
+    padding: '8px 12px', background: '#111', color: '#ff0',
+    border: '1px solid #ff0', borderRadius: '8px',
     fontFamily: 'monospace', fontSize: '12px', cursor: 'pointer', opacity: '0.85'
   });
   btn.addEventListener('click', toggle);
