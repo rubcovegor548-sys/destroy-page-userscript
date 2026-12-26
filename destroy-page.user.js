@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Destroy Page — Canvas Eater v2.3
+// @name         Destroy Page — Eater v3.0 (real chunks)
 // @namespace    local.destroy.eater
-// @version      2.3
-// @description  Cursor erases a film over the page (ragged holes + crumbs). Toggle Alt+E.
+// @version      3.0
+// @description  Cursor physically eats the page: elements removed, chunks fly away. Toggle Alt+E.
 // @match        *://*/*
 // @grant        none
 // ==/UserScript==
@@ -11,107 +11,99 @@
   'use strict';
 
   const CONFIG = window.DP_CONFIG || {
-    filmColor: 'rgba(10,10,12,0.92)', // цвет плёнки, которую «съедаем»
-    brushSize: 70,                    // радиус укуса
-    biteEvery: 10,                    // рисовать укус каждые N px движения
-    crumbsPerBite: 6
+    brushSize: 60,          // радиус «укуса» в px
+    biteEvery: 14,          // каждые N px движения — кусок
+    chunksPerBite: 7,       // кусков на один укус
+    maxAreaRatio: 0.5       // не жрать элементы больше 50% экрана
   };
 
+  const SKIP = new Set(['HTML','BODY','SCRIPT','STYLE','HEAD','META','LINK','VIDEO','AUDIO','IFRAME','INPUT','TEXTAREA','SELECT','CANVAS']);
+  const chunks = [];
   let active = false;
-  let canvas = null, ctx = null;
-  let crumbsCanvas = null, crumbsCtx = null;
   let lastX = 0, lastY = 0, moved = 0;
   let rafId = null;
-  const crumbs = [];
+  let styleEl = null;
 
-  function ensureCanvases() {
-    if (!canvas) {
-      canvas = document.createElement('canvas');
-      canvas.width = window.innerWidth;
-      canvas.height = window.innerHeight;
-      Object.assign(canvas.style, {
-        position: 'fixed', inset: '0', pointerEvents: 'none',
-        zIndex: 2147483646
-      });
-      document.body.appendChild(canvas);
-      ctx = canvas.getContext('2d');
-      fillFilm();
+  // ===== Создание рваного куска =====
+  function createChunk(el, x, y, w, h) {
+    const c = el.cloneNode(true);
+    // Убираем вложенные интерактивные элементы, чтобы не тормозило
+    c.querySelectorAll('script, style').forEach(n => n.remove());
+    c.classList.add('dp-chunk');
+
+    // Случайный рваный clip-path (полигон)
+    const pts = [];
+    const steps = 6 + Math.floor(Math.random() * 4);
+    for (let i = 0; i < steps; i++) {
+      const ang = (i / steps) * Math.PI * 2;
+      const r = 35 + Math.random() * 20; // проценты
+      const px = 50 + Math.cos(ang) * r;
+      const py = 50 + Math.sin(ang) * r;
+      pts.push(`${px.toFixed(1)}% ${py.toFixed(1)}%`);
     }
-    if (!crumbsCanvas) {
-      crumbsCanvas = document.createElement('canvas');
-      crumbsCanvas.width = window.innerWidth;
-      crumbsCanvas.height = window.innerHeight;
-      Object.assign(crumbsCanvas.style, {
-        position: 'fixed', inset: '0', pointerEvents: 'none',
-        zIndex: 2147483647
-      });
-      document.body.appendChild(crumbsCanvas);
-      crumbsCtx = crumbsCanvas.getContext('2d');
-    }
+    const polygon = `polygon(${pts.join(',')})`;
+
+    Object.assign(c.style, {
+      position: 'fixed',
+      left: x + 'px',
+      top: y + 'px',
+      width: w + 'px',
+      height: h + 'px',
+      margin: '0',
+      pointerEvents: 'none',
+      zIndex: '2147483000',
+      transform: 'translate(0,0) rotate(0deg)',
+      clipPath: polygon,
+      webkitClipPath: polygon,
+      willChange: 'transform'
+    });
+
+    document.body.appendChild(c);
+
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const dx = cx - lastX;
+    const dy = cy - lastY;
+    const dist = Math.max(1, Math.hypot(dx, dy));
+    const force = Math.min(3, 1 + (CONFIG.brushSize / 40));
+
+    chunks.push({
+      el: c,
+      x, y,
+      vx: (dx / dist) * (3 + Math.random() * 4) * force,
+      vy: (dy / dist) * (3 + Math.random() * 4) * force - 2,
+      rot: 0,
+      vr: (Math.random() - 0.5) * 12,
+      w, h,
+      life: 1
+    });
   }
 
-  function fillFilm() {
-    if (!ctx) return;
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = CONFIG.filmColor;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-  }
+  // ===== Пожирание элемента =====
+  function eatElement(el, mouseX, mouseY) {
+    if (!el || SKIP.has(el.tagName)) return;
+    if (el.classList.contains('dp-chunk')) return;
 
-  // Стираем рваную дырку
-  function eraseHole(x, y, radius) {
-    if (!ctx) return;
-    ctx.globalCompositeOperation = 'destination-out';
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) return;
+    if (rect.width * rect.height > window.innerWidth * window.innerHeight * CONFIG.maxAreaRatio) return;
 
-    // основная дырка
-    ctx.beginPath();
-    ctx.arc(x, y, radius * (0.85 + Math.random() * 0.3), 0, Math.PI * 2);
-    ctx.fill();
-
-    // рваные брызги
-    const splashes = 6 + Math.floor(Math.random() * 6);
-    for (let i = 0; i < splashes; i++) {
-      const ang = Math.random() * Math.PI * 2;
-      const dist = radius * (0.6 + Math.random() * 0.9);
-      const r = radius * (0.12 + Math.random() * 0.25);
-      ctx.beginPath();
-      ctx.arc(x + Math.cos(ang) * dist, y + Math.sin(ang) * dist, r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    ctx.globalCompositeOperation = 'source-over';
-  }
-
-  function spawnCrumbs(x, y) {
-    const n = CONFIG.crumbsPerBite;
+    // Разбиваем прямоугольник элемента на куски вокруг курсора
+    const n = CONFIG.chunksPerBite;
     for (let i = 0; i < n; i++) {
-      crumbs.push({
-        x, y,
-        vx: (Math.random() - 0.5) * 4,
-        vy: (Math.random() - 0.5) * 4 - 1,
-        life: 1,
-        size: 1 + Math.random() * 3,
-        hue: Math.random() * 360
-      });
+      // Берем случайный кусок вокруг курсора в пределах элемента
+      const cw = Math.max(10, rect.width * (0.15 + Math.random() * 0.25));
+      const ch = Math.max(10, rect.height * (0.15 + Math.random() * 0.25));
+      const cx = Math.max(rect.left, Math.min(mouseX + (Math.random() - 0.5) * CONFIG.brushSize * 1.5, rect.right - cw));
+      const cy = Math.max(rect.top, Math.min(mouseY + (Math.random() - 0.5) * CONFIG.brushSize * 1.5, rect.bottom - ch));
+      createChunk(el, cx, cy, cw, ch);
     }
+
+    // Удаляем сам элемент из DOM (реально «съедено»)
+    if (el.parentNode) el.parentNode.removeChild(el);
   }
 
-  function drawCrumbs() {
-    if (!crumbsCtx) return;
-    crumbsCtx.clearRect(0, 0, crumbsCanvas.width, crumbsCanvas.height);
-    for (let i = crumbs.length - 1; i >= 0; i--) {
-      const c = crumbs[i];
-      c.x += c.vx;
-      c.y += c.vy;
-      c.vy += 0.15;
-      c.life -= 0.02;
-      if (c.life <= 0) { crumbs.splice(i, 1); continue; }
-      crumbsCtx.globalAlpha = c.life;
-      crumbsCtx.fillStyle = `hsl(${c.hue}, 90%, 60%)`;
-      crumbsCtx.fillRect(c.x, c.y, c.size, c.size);
-    }
-    crumbsCtx.globalAlpha = 1;
-  }
-
+  // ===== Движение мыши =====
   function onMove(e) {
     if (!active) return;
     const dx = e.clientX - lastX;
@@ -122,20 +114,58 @@
     if (moved < CONFIG.biteEvery) return;
     moved = 0;
 
-    eraseHole(e.clientX, e.clientY, CONFIG.brushSize);
-    spawnCrumbs(e.clientX, e.clientY);
+    // Ищем элемент под курсором (самый глубокий, не наш)
+    let el = document.elementFromPoint(e.clientX, e.clientY);
+    if (!el) return;
+    // Поднимаемся вверх, если попали в служебный тег
+    while (el && (SKIP.has(el.tagName) || el.classList.contains('dp-chunk'))) {
+      el = el.parentElement;
+    }
+    if (!el || el === document.body || el === document.documentElement) return;
+
+    eatElement(el, e.clientX, e.clientY);
   }
 
+  // ===== Анимация кусков =====
   function tick() {
     if (!active) return;
-    drawCrumbs();
+    for (let i = chunks.length - 1; i >= 0; i--) {
+      const c = chunks[i];
+      c.vy += 0.7; // гравитация
+      c.vx *= 0.99;
+      c.x += c.vx;
+      c.y += c.vy;
+      c.rot += c.vr;
+      c.life -= 0.004;
+
+      c.el.style.left = c.x + 'px';
+      c.el.style.top = c.y + 'px';
+      c.el.style.transform = `rotate(${c.rot}deg)`;
+      c.el.style.opacity = Math.max(0, c.life);
+
+      if (c.life <= 0 || c.y > window.innerHeight + 200) {
+        c.el.remove();
+        chunks.splice(i, 1);
+      }
+    }
     rafId = requestAnimationFrame(tick);
   }
 
   function enable() {
     if (active) return;
     active = true;
-    ensureCanvases();
+
+    styleEl = document.createElement('style');
+    styleEl.textContent = `
+      .dp-chunk {
+        position: fixed !important;
+        margin: 0 !important;
+        pointer-events: none !important;
+        transition: none !important;
+      }
+    `;
+    document.head.appendChild(styleEl);
+
     document.addEventListener('mousemove', onMove, { passive: true });
     rafId = requestAnimationFrame(tick);
   }
@@ -146,29 +176,19 @@
     document.removeEventListener('mousemove', onMove);
     if (rafId) cancelAnimationFrame(rafId);
     rafId = null;
-    if (canvas) { canvas.remove(); canvas = null; ctx = null; }
-    if (crumbsCanvas) { crumbsCanvas.remove(); crumbsCanvas = null; crumbsCtx = null; }
-    crumbs.length = 0;
+
+    // Удаляем оставшиеся куски
+    chunks.forEach(c => c.el.remove());
+    chunks.length = 0;
+
+    if (styleEl) { styleEl.remove(); styleEl = null; }
   }
 
   function toggle() { active ? disable() : enable(); }
 
-  // Ресайз
-  window.addEventListener('resize', () => {
-    if (canvas) {
-      canvas.width = window.innerWidth;
-      canvas.height = window.innerHeight;
-      fillFilm();
-    }
-    if (crumbsCanvas) {
-      crumbsCanvas.width = window.innerWidth;
-      crumbsCanvas.height = window.innerHeight;
-    }
-  });
-
-  // Кнопка
+  // ===== UI =====
   const btn = document.createElement('button');
-  btn.textContent = '🍽️ Eater v2.3';
+  btn.textContent = '🍽️ Eater v3.0';
   Object.assign(btn.style, {
     position: 'fixed', right: '16px', bottom: '16px', zIndex: 2147483647,
     padding: '8px 12px', background: '#111', color: '#ff0',
