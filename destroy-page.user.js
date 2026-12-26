@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Destroy Page (local physics) v2
+// @name         Destroy Page (local physics) v2.1
 // @namespace    local.destroy
-// @version      2.0
-// @description  Cursor-driven destruction with full-page clone, physics, collisions, chain reaction. Toggle Alt+E.
+// @version      2.1
+// @description  Cursor-driven destruction without hiding the page. Toggle Alt+E.
 // @match        *://*/*
 // @grant        none
 // ==/UserScript==
@@ -11,18 +11,18 @@
   'use strict';
 
   const CONFIG = window.DP_CONFIG || {
-    cloneMode: true,
     maxAreaRatio: 0.6,
     gravity: 0.9,
     chainReaction: true,
-    sliceOnDetach: true,
+    sliceOnDetach: false,
     sliceCount: 5,
     selector: null
   };
 
   const SKIP = new Set(['HTML','BODY','SCRIPT','STYLE','HEAD','META','LINK','VIDEO','AUDIO','IFRAME','INPUT','TEXTAREA','SELECT','CANVAS']);
   const bodies = [];
-  let active = false, rafId = null, styleEl = null, stage = null, originalSnapshot = null;
+  const detachedSet = new WeakSet();
+  let active = false, rafId = null, styleEl = null;
 
   function rectsOverlap(a, b) {
     return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
@@ -34,25 +34,17 @@
 
     styleEl = document.createElement('style');
     styleEl.textContent = `
-      #dp-stage { position: fixed; inset: 0; z-index: 2147482000; pointer-events: none; overflow: hidden; }
-      .dp-body { position: fixed !important; margin: 0 !important; pointer-events: none !important; z-index: 2147483000 !important; will-change: transform; transition: none !important; }
-      .dp-slice { position: fixed !important; pointer-events: none !important; z-index: 2147483001 !important; will-change: transform; overflow: hidden; }
+      .dp-body {
+        position: fixed !important;
+        margin: 0 !important;
+        pointer-events: none !important;
+        z-index: 2147483000 !important;
+        will-change: transform;
+        transition: none !important;
+        transform-origin: center center;
+      }
     `;
     document.head.appendChild(styleEl);
-
-    if (CONFIG.cloneMode) {
-      stage = document.createElement('div');
-      stage.id = 'dp-stage';
-      document.body.appendChild(stage);
-
-      const clone = document.body.cloneNode(true);
-      clone.querySelectorAll('script, #dp-stage, .dp-body, .dp-slice').forEach(n => n.remove());
-      clone.style.position = 'relative';
-      clone.style.margin = '0';
-      originalSnapshot = document.body.style.opacity;
-      document.body.style.opacity = '0';
-      stage.appendChild(clone);
-    }
 
     document.addEventListener('mousemove', onMove, { passive: true });
     document.addEventListener('click', onClick, true);
@@ -66,12 +58,18 @@
     document.removeEventListener('click', onClick, true);
     if (rafId) cancelAnimationFrame(rafId);
     rafId = null;
-    bodies.length = 0;
-    if (stage) { stage.remove(); stage = null; }
-    if (originalSnapshot !== null) {
-      document.body.style.opacity = originalSnapshot;
-      originalSnapshot = null;
+
+    // Убираем все оторванные тела, возвращая страницу к исходному виду
+    for (const b of bodies) {
+      if (b.placeholder && b.placeholder.parentNode) {
+        b.placeholder.parentNode.insertBefore(b.el, b.placeholder);
+        b.placeholder.remove();
+      } else if (b.el && b.el.parentNode) {
+        b.el.remove();
+      }
     }
+    bodies.length = 0;
+
     if (styleEl) { styleEl.remove(); styleEl = null; }
   }
 
@@ -79,12 +77,31 @@
 
   function detach(el, mouseX, mouseY, power = 1) {
     if (!el || SKIP.has(el.tagName)) return;
-    if (el.classList.contains('dp-body') || el.classList.contains('dp-slice')) return;
+    if (detachedSet.has(el)) return;
     if (CONFIG.selector && !el.matches(CONFIG.selector)) return;
 
     const rect = el.getBoundingClientRect();
     if (rect.width < 4 || rect.height < 4) return;
     if (rect.width * rect.height > window.innerWidth * window.innerHeight * CONFIG.maxAreaRatio) return;
+
+    detachedSet.add(el);
+
+    // Запоминаем позицию в потоке (куда вернуть при выключении)
+    const placeholder = document.createElement('span');
+    placeholder.style.display = 'none';
+    if (el.parentNode) {
+      el.parentNode.insertBefore(placeholder, el);
+    }
+
+    // Фиксируем элемент на месте
+    el.classList.add('dp-body');
+    Object.assign(el.style, {
+      left: rect.left + 'px',
+      top: rect.top + 'px',
+      width: rect.width + 'px',
+      height: rect.height + 'px',
+      transform: 'translate(0,0) rotate(0deg)'
+    });
 
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
@@ -92,50 +109,14 @@
     const dy = cy - mouseY;
     const dist = Math.max(1, Math.hypot(dx, dy));
 
-    if (CONFIG.sliceOnDetach && rect.height > 20) {
-      const n = CONFIG.sliceCount;
-      const sliceH = rect.height / n;
-      for (let i = 0; i < n; i++) {
-        const slice = el.cloneNode(true);
-        slice.classList.add('dp-slice');
-        Object.assign(slice.style, {
-          left: rect.left + 'px',
-          top: (rect.top + i * sliceH) + 'px',
-          width: rect.width + 'px',
-          height: sliceH + 'px',
-          clipPath: `inset(${i * sliceH}px 0 ${rect.height - (i + 1) * sliceH}px 0)`,
-          transform: 'translate(0,0) rotate(0deg)'
-        });
-        (stage || document.body).appendChild(slice);
-
-        bodies.push({
-          el: slice, x: rect.left, y: rect.top + i * sliceH,
-          vx: (dx / dist) * (6 + Math.random() * 6) * power,
-          vy: (dy / dist) * (6 + Math.random() * 6) * power - 4,
-          rot: 0, vr: (Math.random() - 0.5) * 10 * power,
-          w: rect.width, h: sliceH
-        });
-      }
-      el.style.visibility = 'hidden';
-    } else {
-      const clone = el.cloneNode(true);
-      clone.classList.add('dp-body');
-      Object.assign(clone.style, {
-        left: rect.left + 'px', top: rect.top + 'px',
-        width: rect.width + 'px', height: rect.height + 'px',
-        transform: 'translate(0,0) rotate(0deg)'
-      });
-      (stage || document.body).appendChild(clone);
-      el.style.visibility = 'hidden';
-
-      bodies.push({
-        el: clone, x: rect.left, y: rect.top,
-        vx: (dx / dist) * (6 + Math.random() * 6) * power,
-        vy: (dy / dist) * (6 + Math.random() * 6) * power - 4,
-        rot: 0, vr: (Math.random() - 0.5) * 8 * power,
-        w: rect.width, h: rect.height
-      });
-    }
+    bodies.push({
+      el, placeholder,
+      x: rect.left, y: rect.top,
+      vx: (dx / dist) * (6 + Math.random() * 6) * power,
+      vy: (dy / dist) * (6 + Math.random() * 6) * power - 4,
+      rot: 0, vr: (Math.random() - 0.5) * 8 * power,
+      w: rect.width, h: rect.height
+    });
   }
 
   function onMove(e) {
@@ -143,13 +124,13 @@
     const el = document.elementFromPoint(e.clientX, e.clientY);
     if (!el) return;
     let target = el;
-    while (target && (SKIP.has(target.tagName) || target.classList.contains('dp-body') || target.classList.contains('dp-slice'))) {
+    while (target && (SKIP.has(target.tagName) || target.classList.contains('dp-body'))) {
       target = target.parentElement;
     }
     if (!target || target === document.body || target === document.documentElement) return;
     const speed = Math.hypot(e.movementX, e.movementY);
-    if (speed > 3 && Math.random() < Math.min(0.35, speed / 120)) {
-      detach(target, e.clientX, e.clientY, Math.min(2, speed / 25));
+    if (speed > 1.5 && Math.random() < Math.min(0.5, speed / 80)) {
+      detach(target, e.clientX, e.clientY, Math.min(2, speed / 20));
     }
   }
 
@@ -225,6 +206,7 @@
 
       if (b.y > window.innerHeight + 200 || b.x < -300 || b.x > window.innerWidth + 300) {
         b.el.remove();
+        if (b.placeholder) b.placeholder.remove();
         bodies.splice(i, 1);
       }
     }
@@ -232,7 +214,7 @@
   }
 
   const btn = document.createElement('button');
-  btn.textContent = '💥 Destroy v2';
+  btn.textContent = '💥 Destroy v2.1';
   Object.assign(btn.style, {
     position: 'fixed', right: '16px', bottom: '16px', zIndex: 2147483647,
     padding: '8px 12px', background: '#111', color: '#f55',
