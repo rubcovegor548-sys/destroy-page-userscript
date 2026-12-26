@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Destroy Page — Chunk Eater v6.0
+// @name         Destroy Page — Chunk Eater v6.1
 // @namespace    local.destroy.chunks
-// @version      6.0
-// @description  Cursor tears page into flying chunks. No hiding of page, no external libs. Toggle Alt+E.
+// @version      6.1
+// @description  Cursor bites small ragged chunks out of the page. No hiding of whole page. Toggle Alt+E.
 // @match        *://*/*
 // @grant        none
 // ==/UserScript==
@@ -11,12 +11,13 @@
   'use strict';
 
   const CONFIG = window.DP_CONFIG || {
-    biteRadius: 70,         // радиус откуса
-    chunksPerBite: 3,       // кусков за один укус
-    gravity: 0.8,           // гравитация
-    friction: 0.99,         // трение
-    restitution: 0.4,       // отскок
-    maxAreaRatio: 0.45      // не жрать элемент больше 45% экрана
+    biteRadius: 70,
+    biteEvery: 12,
+    cellSize: 28,          // размер решётки дробления
+    gravity: 0.8,
+    friction: 0.99,
+    restitution: 0.4,
+    maxAreaRatio: 0.45
   };
 
   const SKIP = new Set(['HTML','BODY','SCRIPT','STYLE','HEAD','META','LINK','VIDEO','AUDIO','IFRAME','INPUT','TEXTAREA','SELECT','CANVAS']);
@@ -27,13 +28,12 @@
   let styleEl = null;
   let lastX = 0, lastY = 0, moved = 0;
 
-  // ---------- Рваный clip-path ----------
   function raggedPolygon() {
     const pts = [];
     const n = 8 + Math.floor(Math.random() * 6);
     for (let i = 0; i < n; i++) {
       const ang = (i / n) * Math.PI * 2;
-      const r = 35 + Math.random() * 18; // от центра
+      const r = 35 + Math.random() * 18;
       const x = 50 + Math.cos(ang) * r;
       const y = 50 + Math.sin(ang) * r;
       pts.push(`${x.toFixed(1)}% ${y.toFixed(1)}%`);
@@ -41,67 +41,93 @@
     return `polygon(${pts.join(',')})`;
   }
 
-  // ---------- Отрыв куска ----------
-  function detachChunk(el, mouseX, mouseY, power) {
+  // Режем элемент на мелкие куски
+  function shatterElement(el, mouseX, mouseY) {
     if (!el || SKIP.has(el.tagName)) return;
     if (detached.has(el)) return;
-    if (el.dataset.dpChunk) return;
 
     const rect = el.getBoundingClientRect();
     if (rect.width < 6 || rect.height < 6) return;
     if (rect.width * rect.height > window.innerWidth * window.innerHeight * CONFIG.maxAreaRatio) return;
 
-    // Клонируем кусок
-    const clone = el.cloneNode(true);
-    clone.querySelectorAll('script,style').forEach(n => n.remove());
-    clone.dataset.dpChunk = '1';
-    clone.classList.add('dp-chunk');
+    detached.add(el);
 
-    const poly = raggedPolygon();
-    Object.assign(clone.style, {
-      position: 'fixed',
-      left: rect.left + 'px',
-      top: rect.top + 'px',
-      width: rect.width + 'px',
-      height: rect.height + 'px',
-      margin: '0',
-      pointerEvents: 'none',
-      zIndex: '2147483000',
-      transform: 'translate(0,0) rotate(0deg)',
-      clipPath: poly,
-      webkitClipPath: poly,
-      willChange: 'transform'
-    });
+    // Сколько кусков создаём вокруг точки укуса
+    const cs = CONFIG.cellSize;
+    const startX = Math.max(rect.left, mouseX - CONFIG.biteRadius);
+    const endX = Math.min(rect.right, mouseX + CONFIG.biteRadius);
+    const startY = Math.max(rect.top, mouseY - CONFIG.biteRadius);
+    const endY = Math.min(rect.bottom, mouseY + CONFIG.biteRadius);
 
-    document.body.appendChild(clone);
+    for (let y = startY; y < endY; y += cs) {
+      for (let x = startX; x < endX; x += cs) {
+        const cw = Math.min(cs, rect.right - x);
+        const ch = Math.min(cs, rect.bottom - y);
+        if (cw < 3 || ch < 3) continue;
 
-    // Скрываем оригинал (НЕ удаляем)
-    if (!el.dataset.dpOrigHidden) {
-      el.dataset.dpOrigHidden = '1';
-      el.dataset.dpOrigVis = el.style.visibility;
-      el.style.visibility = 'hidden';
-      detached.add(el);
+        // Создаём клон всего элемента, но показываем только нужный фрагмент
+        // (упрощённо: клон с clip-path и сдвигом фона через transform)
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('script,style').forEach(n => n.remove());
+        clone.dataset.dpChunk = '1';
+        clone.classList.add('dp-chunk');
+
+        const poly = raggedPolygon();
+        Object.assign(clone.style, {
+          position: 'fixed',
+          left: x + 'px',
+          top: y + 'px',
+          width: cw + 'px',
+          height: ch + 'px',
+          overflow: 'hidden',
+          margin: '0',
+          pointerEvents: 'none',
+          zIndex: '2147483000',
+          transform: 'translate(0,0) rotate(0deg)',
+          clipPath: poly,
+          webkitClipPath: poly,
+          willChange: 'transform',
+          // сдвигаем содержимое, чтобы внутри куска был нужный фрагмент
+          // (визуально имитация, т.к. clone содержит весь элемент)
+          background: 'transparent'
+        });
+
+        // Компенсируем смещение: вложенный контент клона сдвигаем на -x,-y
+        // чтобы в маленьком окне был виден нужный кусок.
+        // Но так как clone содержит весь элемент, применим transform к его детям.
+        const inner = document.createElement('div');
+        inner.style.position = 'absolute';
+        inner.style.left = (-(x - rect.left)) + 'px';
+        inner.style.top = (-(y - rect.top)) + 'px';
+        inner.style.width = rect.width + 'px';
+        inner.style.height = rect.height + 'px';
+        while (clone.firstChild) inner.appendChild(clone.firstChild);
+        clone.appendChild(inner);
+
+        document.body.appendChild(clone);
+
+        // Импульс
+        const dx = (x + cw/2) - mouseX;
+        const dy = (y + ch/2) - mouseY;
+        const dist = Math.max(1, Math.hypot(dx, dy));
+        const power = 1 + Math.random() * 1.5;
+
+        chunks.push({
+          el: clone,
+          x, y,
+          vx: (dx / dist) * (4 + Math.random() * 4) * power,
+          vy: (dy / dist) * (4 + Math.random() * 4) * power - 2,
+          rot: 0,
+          vr: (Math.random() - 0.5) * 14 * power,
+          w: cw, h: ch
+        });
+      }
     }
 
-    // Импульс от мыши
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const dx = cx - mouseX;
-    const dy = cy - mouseY;
-    const dist = Math.max(1, Math.hypot(dx, dy));
-
-    chunks.push({
-      el: clone,
-      x: rect.left, y: rect.top,
-      vx: (dx / dist) * (4 + Math.random() * 4) * power,
-      vy: (dy / dist) * (4 + Math.random() * 4) * power - 2,
-      rot: 0,
-      vr: (Math.random() - 0.5) * 12 * power,
-      w: rect.width, h: rect.height
-    });
+    // Скрываем оригинал
+    el.style.visibility = 'hidden';
   }
 
-  // ---------- Поиск элемента под курсором ----------
   function findTarget(x, y) {
     let el = document.elementFromPoint(x, y);
     while (el && (SKIP.has(el.tagName) || el.classList.contains('dp-chunk'))) {
@@ -111,7 +137,6 @@
     return el;
   }
 
-  // ---------- Движение мыши ----------
   function onMove(e) {
     if (!active) return;
     const dx = e.clientX - lastX;
@@ -119,24 +144,17 @@
     moved += Math.hypot(dx, dy);
     lastX = e.clientX; lastY = e.clientY;
 
-    if (moved < 10) return; // порог, чтобы не спамить
+    if (moved < CONFIG.biteEvery) return;
     moved = 0;
 
     const target = findTarget(e.clientX, e.clientY);
     if (!target) return;
-
-    const speed = Math.hypot(dx, dy);
-    const power = Math.min(2.5, 0.6 + speed / 30);
-
-    for (let i = 0; i < CONFIG.chunksPerBite; i++) {
-      detachChunk(target, e.clientX, e.clientY, power);
-      break; // один и тот же элемент — один раз; если нужен разлёт по нескольким, увеличь
-    }
+    shatterElement(target, e.clientX, e.clientY);
   }
 
-  // ---------- Клик — взрыв ----------
   function onClick(e) {
     if (!active) return;
+    if (e.target && e.target.closest('#dp-toggle-btn')) return;
     const R = 260;
     for (const c of chunks) {
       const cx = c.x + c.w / 2;
@@ -153,7 +171,6 @@
     }
   }
 
-  // ---------- Физика ----------
   function tick() {
     if (!active) return;
     const H = window.innerHeight;
@@ -167,7 +184,6 @@
       c.y += c.vy;
       c.rot += c.vr;
 
-      // Пол
       if (c.y + c.h > H) {
         c.y = H - c.h;
         c.vy *= -CONFIG.restitution;
@@ -176,7 +192,6 @@
         if (Math.abs(c.vy) < 1) c.vy = 0;
       }
 
-      // Улетел за экран — удаляем
       if (c.y > H + 200 || c.x < -300 || c.x > window.innerWidth + 300) {
         c.el.remove();
         chunks.splice(i, 1);
@@ -191,11 +206,9 @@
     rafId = requestAnimationFrame(tick);
   }
 
-  // ---------- Вкл/выкл ----------
   function enable() {
     if (active) return;
     active = true;
-
     styleEl = document.createElement('style');
     styleEl.textContent = `
       .dp-chunk {
@@ -204,13 +217,13 @@
         pointer-events: none !important;
         transition: none !important;
         z-index: 2147483000 !important;
+        overflow: hidden !important;
       }
     `;
     document.head.appendChild(styleEl);
 
     document.addEventListener('mousemove', onMove, { passive: true });
     document.addEventListener('click', onClick, true);
-
     rafId = requestAnimationFrame(tick);
   }
 
@@ -222,14 +235,10 @@
     if (rafId) cancelAnimationFrame(rafId);
     rafId = null;
 
-    // Возвращаем скрытые оригиналы
     document.querySelectorAll('[data-dp-orig-hidden]').forEach(el => {
-      el.style.visibility = el.dataset.dpOrigVis || '';
+      el.style.visibility = '';
       delete el.dataset.dpOrigHidden;
-      delete el.dataset.dpOrigVis;
     });
-
-    // Удаляем куски
     document.querySelectorAll('.dp-chunk').forEach(n => n.remove());
     chunks.length = 0;
 
@@ -238,16 +247,19 @@
 
   function toggle() { active ? disable() : enable(); }
 
-  // ---------- UI ----------
   const btn = document.createElement('button');
-  btn.textContent = '💥 Eater v6.0';
+  btn.id = 'dp-toggle-btn';
+  btn.textContent = '💥 Eater v6.1';
   Object.assign(btn.style, {
     position: 'fixed', right: '16px', bottom: '16px', zIndex: 2147483647,
     padding: '8px 12px', background: '#111', color: '#ff0',
     border: '1px solid #ff0', borderRadius: '8px',
     fontFamily: 'monospace', fontSize: '12px', cursor: 'pointer', opacity: '0.85'
   });
-  btn.addEventListener('click', toggle);
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggle();
+  });
   document.body.appendChild(btn);
 
   window.addEventListener('keydown', (e) => {
